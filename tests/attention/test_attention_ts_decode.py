@@ -2393,25 +2393,27 @@ def test_attention_ts_decode_fp8_head_ratio_buckets(
 
 
 @pytest.mark.parametrize(
-    ("batch_size", "dtype", "expected_ctas_per_sm", "expected_kv_stages"),
+    ("batch_size", "dtype", "use_attention_sinks", "expected_ctas_per_sm"),
     (
         # 512 CTAs on 152 SMs: persistent, two co-resident CTAs, half-SM ring.
-        (64, "float8_e4m3fn", 2, 12),
+        (64, "float8_e4m3fn", False, 2),
+        # Attention sinks keep the static grid; its later waves co-reside too.
+        (64, "float8_e4m3fn", True, 2),
         # 16-bit K/V stages are twice as wide; the profile is FP8-only.
-        (64, "bfloat16", 1, None),
-        # 64 CTAs fit one wave: no persistence, one CTA per SM.
-        (8, "float8_e4m3fn", 1, None),
+        (64, "bfloat16", False, 1),
+        # 64 CTAs fit one wave: one CTA per SM.
+        (8, "float8_e4m3fn", False, 1),
     ),
-    ids=("fp8-persistent", "bf16-persistent", "fp8-one-wave"),
+    ids=("fp8-persistent", "fp8-sinks-static", "bf16-persistent", "fp8-one-wave"),
 )
 def test_attention_ts_decode_two_ctas_per_sm_policy(
     monkeypatch: pytest.MonkeyPatch,
     batch_size: int,
     dtype: str,
+    use_attention_sinks: bool,
     expected_ctas_per_sm: int,
-    expected_kv_stages: Optional[int],
 ) -> None:
-    """Persistent FP8 Swaps decode is sized for two co-resident CTAs per SM."""
+    """Multi-wave FP8 Swaps decode is sized for two co-resident CTAs per SM."""
     _mock_decode_hardware(monkeypatch)
 
     from contextlib import nullcontext
@@ -2447,6 +2449,7 @@ def test_attention_ts_decode_two_ctas_per_sm_policy(
             "causal",
             False,
             -1,
+            use_attention_sinks=use_attention_sinks,
         )
     finally:
         decode_module._resolve_decode_launch_spec.cache_clear()
@@ -2456,8 +2459,8 @@ def test_attention_ts_decode_two_ctas_per_sm_policy(
     assert policy["ctas_per_sm"] == expected_ctas_per_sm
     assert cfg.ctas_per_sm == expected_ctas_per_sm
     if expected_ctas_per_sm == 2:
-        assert policy["use_persistent_scheduler"] is True
-        assert cfg.kv_stages == expected_kv_stages
+        assert policy["use_persistent_scheduler"] is not use_attention_sinks
+        assert cfg.kv_stages == 12
         # Launch bound, shared memory and TMEM all fit twice into one SM.
         assert _decode_min_blocks_per_mp(cfg, None) == 2
         kv_ring_bytes = cfg.kv_stages * (
