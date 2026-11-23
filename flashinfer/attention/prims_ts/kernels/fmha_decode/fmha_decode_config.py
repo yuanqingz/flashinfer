@@ -65,6 +65,7 @@ from .fmha_decode_constants import (
     MAX_CLUSTER_DIM_X,
     MAX_CLUSTER_PARTIAL_SMEM_BYTES,
     MAX_KV_STAGE_SMEM_KIB,
+    TWO_CTAS_PER_SM_MIN_KV_STAGES,
     MAX_WARP_GROUPS,
     MIN_LOOP_ITERS_PER_SPLIT,
     MMA_K_STEP_BYTES,
@@ -4953,6 +4954,54 @@ def _num_q_tiles_for_launch(cfg: FmhaDecodeConfig) -> int:
     return max(q_geometry.num_q_ctas(cfg.max_seq_len_q), 1)
 
 
+def _try_apply_two_ctas_per_sm(
+    cfg: FmhaDecodeConfig,
+    *,
+    explicit_fields: set[str],
+    seq_len_q: int,
+) -> bool:
+    """Size a persistent single-token decode launch for two co-resident CTAs per SM.
+
+    One CTA of the Swaps FP8 decode keeps an SM's issue slots idle while its
+    K/V tiles are in flight, so a launch with more CTAs than SMs delivers the
+    same bytes sooner when two CTAs share each SM: every CTA takes half of the
+    shared memory (a shorter K/V ring), half of the register file (launch
+    bound 2) and at most half of TMEM. The whole-device time is unchanged; a
+    launch confined to fewer SMs (a green context) reaches the memory
+    bandwidth from about two thirds of the device.
+
+    Qualified for the FP8 K/V, KV128, two-instance Swaps profile without
+    register reallocation or K/V transforms. Explicit ``ctas_per_sm`` or
+    ``kv_stages`` values are left alone.
+    """
+    if {"ctas_per_sm", "kv_stages"} & explicit_fields:
+        return False
+    if (
+        seq_len_q > 1
+        or not cfg.use_persistent_scheduler
+        or cfg.use_keeps_mma_ab
+        or cfg.use_transform_kv
+        or cfg.use_split_kv
+        or cfg.use_cluster_smem_reduction
+        or cfg.use_separate_reduction_kernel
+        or cfg.tile_size_kv != 128
+        or cfg.num_insts_kv != 2
+        or cfg.k_dtype_bytes != 1
+        or cfg.v_dtype_bytes != 1
+        or cfg.uses_task_register_reallocation
+        or 2 * cfg.tmem_alloc_cols > TMEM_MAX_ALLOCATION_COLUMNS
+    ):
+        return False
+    probe = deepcopy(cfg)
+    probe.ctas_per_sm = 2
+    stages = probe.inferred_kv_stages
+    if stages < TWO_CTAS_PER_SM_MIN_KV_STAGES:
+        return False
+    cfg.ctas_per_sm = 2
+    cfg.kv_stages = stages
+    return True
+
+
 def _apply_auto_launch_mode(
     cfg: FmhaDecodeConfig,
     *,
@@ -4964,6 +5013,7 @@ def _apply_auto_launch_mode(
     seq_len_kv: int,
     seq_len_q: int,
     split_kv: bool = True,
+    explicit_fields: set[str] | None = None,
 ) -> str:
     """Apply the static/persistent/split-KV launch heuristic when it is allowed."""
     if not _should_auto_select_launch_mode(
@@ -5022,6 +5072,10 @@ def _apply_auto_launch_mode(
 
     if mode == "persistent":
         cfg.use_persistent_scheduler = True
+        if explicit_fields is not None:
+            _try_apply_two_ctas_per_sm(
+                cfg, explicit_fields=explicit_fields, seq_len_q=seq_len_q
+            )
         return split_kv_mode
     if mode == "gmem_reduction":
         return mode
@@ -5953,6 +6007,7 @@ def make_decode_config(
                 seq_len_kv=seq_len_kv,
                 seq_len_q=seq_len_q,
                 split_kv=split_kv,
+                explicit_fields=explicit_fields,
             )
 
     reduction_mode_preconfigured = (

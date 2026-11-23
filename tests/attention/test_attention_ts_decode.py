@@ -2392,6 +2392,81 @@ def test_attention_ts_decode_fp8_head_ratio_buckets(
     assert policy["groups_tokens_heads_q"] is True
 
 
+@pytest.mark.parametrize(
+    ("batch_size", "dtype", "expected_ctas_per_sm", "expected_kv_stages"),
+    (
+        # 512 CTAs on 152 SMs: persistent, two co-resident CTAs, half-SM ring.
+        (64, "float8_e4m3fn", 2, 12),
+        # 16-bit K/V stages are twice as wide; the profile is FP8-only.
+        (64, "bfloat16", 1, None),
+        # 64 CTAs fit one wave: no persistence, one CTA per SM.
+        (8, "float8_e4m3fn", 1, None),
+    ),
+    ids=("fp8-persistent", "bf16-persistent", "fp8-one-wave"),
+)
+def test_attention_ts_decode_two_ctas_per_sm_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int,
+    dtype: str,
+    expected_ctas_per_sm: int,
+    expected_kv_stages: Optional[int],
+) -> None:
+    """Persistent FP8 Swaps decode is sized for two co-resident CTAs per SM."""
+    _mock_decode_hardware(monkeypatch)
+
+    from contextlib import nullcontext
+    from flashinfer.attention.prims_ts import decode as decode_module
+    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
+    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_constants import (
+        BYTES_PER_KIB,
+        SMEM_CAPACITY_KIB,
+    )
+
+    monkeypatch.setattr(torch.cuda, "device", lambda *_args, **_kwargs: nullcontext())
+    monkeypatch.setattr(
+        fmha_decode_config,
+        "get_max_active_clusters_for_cluster_size",
+        lambda cluster_size: 152 // cluster_size,
+    )
+    decode_module._resolve_decode_launch_spec.cache_clear()
+    try:
+        spec = decode_module._resolve_decode_launch_spec(
+            0,
+            batch_size,
+            64,
+            8,
+            64,
+            16,
+            32768,
+            1,
+            dtype,
+            dtype,
+            dtype,
+            "bfloat16",
+            "HND",
+            "causal",
+            False,
+            -1,
+        )
+    finally:
+        decode_module._resolve_decode_launch_spec.cache_clear()
+
+    cfg = spec.config
+    policy = dict(spec.policy)
+    assert policy["ctas_per_sm"] == expected_ctas_per_sm
+    assert cfg.ctas_per_sm == expected_ctas_per_sm
+    if expected_ctas_per_sm == 2:
+        assert policy["use_persistent_scheduler"] is True
+        assert cfg.kv_stages == expected_kv_stages
+        # Launch bound, shared memory and TMEM all fit twice into one SM.
+        assert _decode_min_blocks_per_mp(cfg, None) == 2
+        kv_ring_bytes = cfg.kv_stages * (
+            cfg.smem_k_tile_bytes + cfg.smem_v_tile_bytes
+        ) // 2
+        assert 2 * kv_ring_bytes <= SMEM_CAPACITY_KIB * BYTES_PER_KIB
+        assert 2 * cfg.tmem_alloc_cols <= 512
+
+
 def test_attention_ts_decode_reserves_int32_kv_tile_padding() -> None:
     """The public K/V bound leaves room for the final exclusive tile endpoint."""
 

@@ -27,6 +27,9 @@ FALLBACK_SM_COUNT_B200 = 148
 # 218 KiB budget so Q staging, page-offset staging, and scratch can coexist.
 TOTAL_SMEM_BUDGET_KIB = 218
 MAX_KV_STAGE_SMEM_KIB = 144
+# Two co-resident CTAs per SM halve each CTA's K/V ring. Below this depth the
+# ring no longer hides the GMEM->SMEM latency and the profile is not selected.
+TWO_CTAS_PER_SM_MIN_KV_STAGES = 8
 BYTES_PER_KIB = 1024
 # Dynamic SMEM one CTA can use on the SM100 family: 228 KiB per SM minus the
 # 1 KiB the system reserves. The complete decode layout (pipelines, barriers,

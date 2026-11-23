@@ -262,6 +262,7 @@ def _decode_policy_from_config(
         ("use_cluster_smem_reduction", bool(config.use_cluster_smem_reduction)),
         ("use_persistent_scheduler", bool(config.use_persistent_scheduler)),
         ("groups_tokens_heads_q", bool(config.groups_tokens_heads_q)),
+        ("ctas_per_sm", int(config.ctas_per_sm)),
     )
 
 
