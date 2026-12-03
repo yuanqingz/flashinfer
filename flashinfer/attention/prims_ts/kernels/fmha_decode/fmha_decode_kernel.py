@@ -266,6 +266,10 @@ def _decode_min_blocks_per_mp(cfg: FmhaDecodeConfig, seq_len_kv: int | None) -> 
         or _compute_total_kv_tiles(seq_len_kv, cfg.tile_size_kv)
         >= KV_TILE_256_REGISTER_REALLOCATION_MIN_TILES
     )
+    if cfg.ctas_per_sm > 1:
+        # Co-residency is a launch bound: ptxas sizes the per-thread register
+        # allocation so that this many CTAs fit one SM's register file.
+        return cfg.ctas_per_sm
     return int(
         cfg.use_transform_kv
         or kv256_reallocation
@@ -1591,7 +1595,7 @@ def _build_decode_gen_schedule(
 
     # The static profile checks bound only the Q and K/V pipelines; check the
     # complete layout against the SM100-family SMEM capacity.
-    smem_capacity_bytes = SMEM_CAPACITY_KIB * BYTES_PER_KIB
+    smem_capacity_bytes = SMEM_CAPACITY_KIB * BYTES_PER_KIB // cfg.ctas_per_sm
     smem_allocator, clc_response_alloc = allocate_smem()
     if (
         cfg.uses_q_token_kv_block_sparse_page_membership

@@ -756,6 +756,10 @@ class FmhaDecodeConfig:
     # K/V TMA pipeline depth. Deeper KV staging hides the long
     # GMEM→SMEM latency in the BMM1↔BMM2 chain.
     kv_stages: int = 4
+    # Co-resident CTAs per SM the launch is sized for. With 2, each CTA takes
+    # half of the SM's shared memory, registers and TMEM, so a second CTA of
+    # the same kernel can run on the SM and overlap its K/V load latency.
+    ctas_per_sm: int = 1
     # Transformed K/V pipeline depth for mixed Q/KV modes. Raw K/V is loaded
     # into SmemKv, converted to the Q-side MMA input type, then consumed by MMA.
     # Zero selects the profile-derived stage count.
@@ -1018,7 +1022,7 @@ class FmhaDecodeConfig:
         # whole SM register file. Complete 8-register/thread quanta leave
         # unused SM registers when a CTA has more than 16 warps.
         total_warps = self.threads_per_cta // WARP_THREADS
-        initial_regs = 65536 // (self.threads_per_cta * 8) * 8
+        initial_regs = 65536 // self.ctas_per_sm // (self.threads_per_cta * 8) * 8
         softmax_warps = self.softmax0_num_warps + (
             self.softmax1_num_warps if self.num_insts_kv != 1 else 0
         )
@@ -2102,7 +2106,7 @@ class FmhaDecodeConfig:
         # above this budget for alignment, barriers, and scheduler state.
         kv_budget_bytes = min(
             MAX_KV_STAGE_SMEM_KIB * BYTES_PER_KIB,
-            TOTAL_SMEM_BUDGET_KIB * BYTES_PER_KIB - fixed_bytes,
+            TOTAL_SMEM_BUDGET_KIB * BYTES_PER_KIB // self.ctas_per_sm - fixed_bytes,
         )
         inferred_stages = max(1, kv_budget_bytes * BITS_PER_BYTE // kv_tile_bits)
         return inferred_stages
